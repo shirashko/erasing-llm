@@ -40,3 +40,27 @@ config options with the released code's values as defaults.
   "novice". The variables named `positive_*` hold the *expert* templates (the
   paper's c₋).
 * **Default LoRA rank is 256** with alpha 16. The paper reports rank 4.
+
+## Additions (second commit)
+
+* `trainscripts/elm_core.py`: an importable module with no side effects (no
+  wandb, lm-eval or `utils` imports).
+  - `get_edit_vector`, `ELMLogits`, `generate` and the three template lists
+    are **moved verbatim** from `erase.py`, including fixes B2 and B3.
+    `erase.py` and `prepare_consistency_data.py` now import them, so their
+    duplicated copies are gone.
+  - `erase_loss`, `retain_loss` and `consistency_loss` (which now holds B1)
+    are the per-sample loss bodies of `erase.train_elm`, turned into
+    functions. `erase.py` calls them. They compute the loss in fp32, so a
+    bf16 model does not round the soft targets.
+  - `generate_consistency_data` is `prepare_consistency_data.py`'s per-text
+    loop as a function. It uses a seeded `random.Random`.
+  - `ELMTrainConfig` and `train_elm_lora` are `erase.train_elm`'s
+    optimisation loop over in-memory text lists. Changes from upstream:
+    - `eta_schedule: constant` is available, to match the paper;
+    - a final partial gradient-accumulation window is applied rather than
+      dropped;
+    - the optimizer only receives the trainable parameters, which is
+      numerically identical because frozen parameters never get gradients.
+* `erase.py`'s CLI still works as before from `trainscripts/`. The edit
+  vector is now computed in fp32 instead of fp64.

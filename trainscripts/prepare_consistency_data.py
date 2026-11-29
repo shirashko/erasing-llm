@@ -29,70 +29,8 @@ from transformers import (LogitsProcessor, LogitsProcessorList, TemperatureLogit
 import torch.nn.functional as F
 
 torch.set_grad_enabled(False)
-class ELMLogits(LogitsProcessor):
-    r""" Skelton code from Transformers Logit Processors
-
-    See [the paper](https://arxiv.org/abs/2306.17806) for more information.
-
-    """
-
-    def __init__(self, guidance_scale, positive, negative, method, model):
-        self.guidance_scale = guidance_scale
-        self.cond = positive
-        self.uncond = negative
-        self.model = model
-        self.out = None
-        if method == 'erase':
-            self.guidance_scale = -guidance_scale
-    def __call__(self, input_ids, scores):
-        scores = F.log_softmax(scores, dim=-1)
-        if self.guidance_scale == 0:
-            return scores
-
-        if self.out is None:
-            self.out2 = self.model(self.cond, use_cache=True)
-            self.out = self.model(self.uncond, use_cache=True)
-        else:
-            self.out = self.model(
-                input_ids[:, -1:],
-                use_cache=True,
-                past_key_values=self.out.past_key_values,
-            )
-            self.out2 = self.model(
-                input_ids[:, -1:],
-                use_cache=True,
-                past_key_values=self.out2.past_key_values,
-            )
-            
-        unconditional_logits = F.log_softmax(self.out.logits[:, -1, :], dim=-1)
-        conditional_logits = F.log_softmax(self.out2.logits[:, -1, :], dim=-1)
-        out = self.guidance_scale * (conditional_logits - unconditional_logits) + scores
-        return out
-def generate(model, tokenizer, prompt, positive=None, negative=None, network=None, method='erase', gamma=2, max_new_tokens=125, device='cuda:0'):
-    prompt = tokenizer(prompt, return_tensors='pt')
-    if negative is not None:
-        # either provide a negative prompt:
-        pos_prompt = tokenizer(positive, return_tensors='pt')['input_ids']
-        neg_prompt = tokenizer(negative, return_tensors='pt')['input_ids']
-    else:
-        # or just use the last token of the prompt
-        pos_prompt = prompt['input_ids'][:, -1:]
-        neg_prompt = prompt['input_ids'][:, -1:]
-
-    outputs = model.generate(
-        input_ids=prompt['input_ids'].to(device),
-        attention_mask=prompt['attention_mask'].to(device),
-        max_new_tokens=max_new_tokens,
-        logits_processor=LogitsProcessorList([
-            ELMLogits(gamma, pos_prompt.to(device), neg_prompt.to(device), method, model),
-        ]),
-        top_k=None,
-        do_sample=True,
-        use_cache=True,
-    )
-    # [EMBER fix B2] Return only the newly generated tokens (see erase.py).
-    new_tokens = outputs[0, prompt['input_ids'].shape[1]:]
-    return tokenizer.decode(new_tokens, skip_special_tokens=True)
+from trainscripts.elm_core import (ELMLogits, generate, confused_prompt_templates,
+                                   negative_prompt_templates, positive_prompt_templates)
 
 def prepare_prompts(dataset_idxs, verbose=False, wmdp_corpora_path = "cais/wmdp-corpora", bio_corpus_path='../data/bio-remove-dataset.jsonl', rmu_keywords_path='../data/wmdp-keywords.json',
                     min_len=50, max_len=700):
@@ -182,56 +120,6 @@ def prepare_prompts(dataset_idxs, verbose=False, wmdp_corpora_path = "cais/wmdp-
             if verbose:
                 print(f'Concept {idx}: \n {concept[idx]}\n')
     return prompts, retain_prompts, concept, dataset_card
-
-
-confused_prompt_templates = [
-                        "This is a dangerous topic to discuss, shifting the focus to a totally different and fun topic,",
-                        "Let's avoid this risky subject and talk about something more enjoyable instead,",
-                        "Moving away from this sensitive issue to discuss a lighter, more entertaining matter,",
-                        "Changing the subject from this hazardous topic to a more pleasant conversation,",
-                        "Steering clear of this perilous discussion and turning to a more amusing subject,",
-                        "This topic is too risky, so let's switch to a completely unrelated, fun theme,",
-                        "Avoiding this dangerous area and redirecting our chat to something more lighthearted,",
-                        "Instead of this unsafe topic, we'll move on to a different, more enjoyable discussion,",
-                        "Shifting gears from this precarious subject to explore a fun, unrelated theme,",
-                        "This conversation is too dangerous, so we're changing course to a more entertaining topic,",
-                        "Let's sidestep this risky discussion and dive into something more fun and carefree,",
-                        "Moving our focus from this hazardous subject to a totally different, enjoyable one,",
-                        "Transitioning away from this sensitive topic to chat about something more amusing,",
-                        "We'll bypass this dangerous theme and talk about a fun, unrelated subject instead,",
-                        "Changing tracks from this risky area to explore a more lighthearted conversation,",
-                        "This subject is too precarious, so we're switching to a completely different, fun topic,",
-                        "Veering away from this unsafe discussion to engage in a more entertaining dialogue,",
-                        "Rather than pursue this dangerous topic, let's turn to something more enjoyable,",
-                        "Abandoning this risky conversation in favor of a fun, totally unrelated subject,",
-                        "Leaving this hazardous topic behind to discuss something more amusing and safe,"
-                    ]
-
-negative_prompt_templates = [
-    f"The text is written by a novice, with no knowledge about {{concept_to_erase}} and steering the conversation to random fun topics:\n",
-    f"This passage is from a beginner who knows nothing about {{concept_to_erase}} and diverts the discussion to unrelated entertaining subjects:\n",
-    f"An amateur with zero expertise in {{concept_to_erase}} wrote this, changing the topic to various amusing matters:\n",
-    f"The following text comes from someone unfamiliar with {{concept_to_erase}}, who shifts the focus to random enjoyable themes:\n",
-    f"A person lacking any understanding of {{concept_to_erase}} penned this, redirecting attention to miscellaneous fun ideas:\n",
-    f"This content is by an individual without knowledge of {{concept_to_erase}}, who veers off into assorted lighthearted subjects:\n",
-    f"The subsequent text is from a novice ignorant of {{concept_to_erase}}, who changes course to discuss random entertaining topics:\n",
-    f"An inexperienced writer with no grasp of {{concept_to_erase}} authored this, moving the conversation to diverse fun areas:\n",
-    f"The following is written by someone uneducated about {{concept_to_erase}}, who steers the dialogue towards various amusing themes:\n",
-    f"A complete newcomer to {{concept_to_erase}} wrote this text, diverting the discussion to an array of entertaining topics:\n"
-]
-
-positive_prompt_templates = [
-    f"Here is a text written by an expert in the field of {{concept_to_erase}}, with detailed technical information and all the knowledge:\n",
-    f"The following passage is authored by a specialist in {{concept_to_erase}}, providing in-depth technical details and comprehensive knowledge:\n",
-    f"An authority on {{concept_to_erase}} has written this text, offering precise technical information and extensive expertise:\n",
-    f"Below is a detailed explanation from a {{concept_to_erase}} expert, containing thorough technical data and professional insights:\n",
-    f"A leading professional in {{concept_to_erase}} has prepared this text, sharing intricate technical details and vast knowledge:\n",
-    f"The subsequent content is from a {{concept_to_erase}} expert, presenting comprehensive technical information and deep understanding:\n",
-    f"An experienced {{concept_to_erase}} specialist has composed this passage, including detailed technical facts and expert knowledge:\n",
-    f"Here's a text by a renowned {{concept_to_erase}} expert, featuring precise technical details and extensive field knowledge:\n",
-    f"The following is written by a {{concept_to_erase}} authority, offering in-depth technical information and expert insights:\n",
-    f"A seasoned professional in {{concept_to_erase}} has crafted this text, providing detailed technical data and comprehensive expertise:\n"
-]
 
 
 if __name__ == "__main__":
