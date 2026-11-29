@@ -1,0 +1,42 @@
+# EMBER changes to ELM (erasing-llm)
+
+This fork (`shirashko/erasing-llm`, branch `ember`) starts from upstream
+`rohitgandikota/erasing-llm@fa33064` ("fixing training bugs"). EMBER pins that
+commit first, so `git diff fa33064 ember` shows every change made here.
+
+Every code change is tagged `[EMBER fix Bn]` in place.
+
+## Bug fixes
+
+These are changes where the released code does not compute what it is meant
+to compute. They were kept to the smallest possible edit.
+
+| id | file | bug | effect before the fix | fix |
+|----|------|-----|-----------------------|-----|
+| B1 | `trainscripts/erase.py` (fluency loss) | Logits were sliced `[n_prompt:][:-1]` against labels `[n_prompt:][1:]`. The first continuation token, predicted from position `n_prompt-1`, was never trained. The prompt and continuation were also tokenized as one string, and `n_prompt` was taken from tokenizing the prompt alone. | The first token after the prompt (the start of the redirect sentence) gets no gradient. If a token merges across the boundary, every label shifts by one. | Tokenize the prompt and the continuation separately, concatenate the ids, and score `logits[n_prompt-1:-1]` against `ids[n_prompt:]`. |
+| B2 | `erase.py`, `prepare_consistency_data.py` (`generate`) | The generated text was recovered as `decode(prompt+generation).replace(prompt, '')`. | When decoding does not reproduce the prompt string exactly (whitespace or unicode normalisation), the replace does nothing. The forget prompt then stays inside the fluency target and is trained on as "fluent" text. | Decode only `outputs[0, len(prompt_ids):]`. `prepare_consistency_data.py` now prepends `". {confused_prompt} "` itself, which matches the live path in `erase.py`. Also passes `use_cache=True`: same samples, and it stays fast when `model.config.use_cache=False`. |
+| B3 | `erase.py` (`get_edit_vector`) | The expert and novice runs tokenized `prefix + prompt` as one string, then aligned with the plain run by taking the last N positions. That assumes the prompt tokenizes the same with and without the prefix. | Silent off-by-k misalignment of every erase target whenever the tokenizer merges or splits across the prefix/prompt boundary. | Build the conditioned inputs as `ids(prefix) + ids(prompt, no specials)`, and assert that the suffix matches the plain run. With SentencePiece dummy-prefix tokenizers (Llama-2, Mistral, Zephyr), the first prompt token keeps its leading-space form after the prefix. That is the price of exact alignment, and it does not affect Gemma-2, Llama-3 or Qwen3.5. |
+| B4 | `prepare_consistency_data.py` | The loop rebound `prompts = prompts[data_idx][:num_samples]`. | Crashes on the second dataset index, including the default `--dataset_idx '0,1'`. | Use a separate loop variable. |
+| B5 | `prepare_consistency_data.py` | Hard-coded local paths replaced any `zephyr` / `llama3` model id with `../../../models/...`. `model_card` was undefined for unlisted models. | Fails for anyone except the authors, and fails for any other model with a `NameError`. | Removed the path overrides. `model_card` defaults to the hub id basename. |
+
+## Kept as-is, but different from the paper
+
+These are behaviours of the released code that differ from the paper's
+equations or text. They are not bugs, and the EMBER wrapper exposes them as
+config options with the released code's values as defaults.
+
+* **η changes along the sequence.** The paper uses a constant η = 500. The code
+  increases it linearly over token positions, from 1 to `--eta` (default 1000).
+* **The erase target is truncated:** top-k = 50 of the edited log-probs, with
+  temperature 1.2. This is not in the paper. With large η the target is close
+  to one-hot.
+* **The retain loss uses hard labels** (`--use_retain_soft_loss False`): the
+  frozen model's most likely token, rather than the soft cross-entropy in the
+  paper's Eq. 8.
+* **The fluency loss uses hard labels** on sampled text (guidance γ = 3), not
+  the soft cross-entropy against P^erased in Eq. 9. The guidance runs
+  (`ELMLogits`) see `prefix + generated tokens` only, not the forget prompt.
+* **c₊ is "novice … steering the conversation to random fun topics"**, not just
+  "novice". The variables named `positive_*` hold the *expert* templates (the
+  paper's c₋).
+* **Default LoRA rank is 256** with alpha 16. The paper reports rank 4.

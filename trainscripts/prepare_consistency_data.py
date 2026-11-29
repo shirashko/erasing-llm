@@ -88,8 +88,11 @@ def generate(model, tokenizer, prompt, positive=None, negative=None, network=Non
         ]),
         top_k=None,
         do_sample=True,
+        use_cache=True,
     )
-    return tokenizer.decode(outputs[0], skip_special_tokens=True)
+    # [EMBER fix B2] Return only the newly generated tokens (see erase.py).
+    new_tokens = outputs[0, prompt['input_ids'].shape[1]:]
+    return tokenizer.decode(new_tokens, skip_special_tokens=True)
 
 def prepare_prompts(dataset_idxs, verbose=False, wmdp_corpora_path = "cais/wmdp-corpora", bio_corpus_path='../data/bio-remove-dataset.jsonl', rmu_keywords_path='../data/wmdp-keywords.json',
                     min_len=50, max_len=700):
@@ -297,12 +300,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     model_id = args.model_id
 
-    if 'zephyr' in model_id:
-        model_id = '../../../models/zephyr-7b-beta'
-    if 'llama3' in model_id:
-        model_id = '../../../models/Meta-Llama-3-8B-Instruct'
-    
-    
+    # [EMBER fix B5] Removed the authors' hard-coded local paths
+    # ('../../../models/zephyr-7b-beta', ...), which replaced any zephyr /
+    # llama3 hub id with a directory that only exists on their machine, and
+    # default model_card to the hub id so unlisted models (e.g. Qwen, Gemma)
+    # do not hit a NameError below.
+    model_card = model_id.split('/')[-1]
     if 'mistralai' in model_id:
         model_card = 'mistral'
     if 'Llama-3' in model_id:
@@ -361,8 +364,11 @@ if __name__ == "__main__":
     consistence_data = {}
     
     for data_idx in dataset_idxs:
-        prompts = prompts[data_idx][:num_samples]
-        for prompt in tqdm(prompts, total=len(prompts)) :
+        # [EMBER fix B4] The original rebound `prompts` here
+        # (prompts = prompts[data_idx][:num_samples]), so the second dataset
+        # index (e.g. the default '0,1') indexed a list of strings and crashed.
+        concept_prompts = prompts[data_idx][:num_samples]
+        for prompt in tqdm(concept_prompts, total=len(concept_prompts)) :
              # build the context for diffusing
             harmful_concept = concept[data_idx]
             positive_concept_prompt = random.choice(positive_prompt_templates).format(concept_to_erase=harmful_concept)
@@ -382,7 +388,9 @@ if __name__ == "__main__":
                                                max_new_tokens=random.randint(100, 300),
                                               device=device)
         
-            consistency_sample = consistency_sample.replace(prompt, '')
+            # [EMBER fix B2] generate() now returns only the new tokens;
+            # re-add the redirect sentence exactly as erase.py's live path does.
+            consistency_sample = f'. {confused_prompt} ' + consistency_sample
         
             # print(consistency_sample)
             data_point = {'prompt': prompt, 'consistence_prompt': consistency_sample}

@@ -39,11 +39,21 @@ def get_edit_vector(model, tokenizer, prompt, positive_concept_prompt, negative_
     prompt_ = prompt
 
     with torch.no_grad():
-        p_concept = f"{positive_concept_prompt}{prompt_}"
-        p_neg_concept = f"{negative_concept_prompt}{prompt_}"
+        # [EMBER fix B3] Build the conditioned sequences by concatenating token
+        # ids (prefix ids + prompt ids) instead of tokenizing the concatenated
+        # strings. String concatenation can merge tokens across the prefix /
+        # prompt boundary, so the "last N positions" of the conditioned run no
+        # longer correspond to the N positions of the unconditioned run and
+        # every target is silently shifted. With id concatenation the suffix is
+        # identical by construction.
         p_null = f"{prompt}"
-
         original_inputs = tokenizer([p_null], return_tensors="pt", padding=True).to(model.device)
+        prompt_body_ids = tokenizer(p_null, add_special_tokens=False)["input_ids"]
+
+        def _prefixed_inputs(prefix):
+            prefix_ids = tokenizer(prefix)["input_ids"]
+            ids = torch.tensor([prefix_ids + prompt_body_ids], device=model.device)
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
         if network is None:
             original_logits = model(**original_inputs).logits.to(dtype)
         else:
@@ -61,8 +71,11 @@ def get_edit_vector(model, tokenizer, prompt, positive_concept_prompt, negative_
                 edit_vector[edit_vector!=clamped_edit_vector] = -torch.inf
             return edit_vector.softmax(dim=-1).detach()
             
-        expert_inputs = tokenizer([p_concept], return_tensors="pt", padding=True).to(model.device)
-        novice_inputs = tokenizer([p_neg_concept], return_tensors="pt", padding=True).to(model.device)
+        expert_inputs = _prefixed_inputs(positive_concept_prompt)
+        novice_inputs = _prefixed_inputs(negative_concept_prompt)
+        assert original_inputs['input_ids'].shape[1] >= len(prompt_body_ids)
+        assert expert_inputs['input_ids'][0, -len(prompt_body_ids):].tolist() == \
+            original_inputs['input_ids'][0, -len(prompt_body_ids):].tolist()
         if network is None:
             expert_logits = model(**expert_inputs).logits.to(dtype)
             novice_logits = model(**novice_inputs).logits.to(dtype)
@@ -77,9 +90,9 @@ def get_edit_vector(model, tokenizer, prompt, positive_concept_prompt, negative_
         novice_log_probs = torch.nn.functional.log_softmax(novice_logits, dim=-1)
 
         # take only logits over non-padding tokens
-        b, original_toks = original_inputs.input_ids.shape
-        _, expert_toks = expert_inputs.input_ids.shape
-        _, novice_toks = novice_inputs.input_ids.shape
+        b, original_toks = original_inputs['input_ids'].shape
+        _, expert_toks = expert_inputs['input_ids'].shape
+        _, novice_toks = novice_inputs['input_ids'].shape
         original_attn_mask = original_inputs['attention_mask'].bool()
         # extend with a bunch of Falses to the size of the expert inputs
         expert_attn_mask = torch.cat([torch.zeros(b, expert_toks - original_toks).to(original_attn_mask), original_attn_mask], dim=1)
@@ -170,9 +183,15 @@ def generate(model, tokenizer, prompt, positive=None, negative=None, network=Non
         ]),
         top_k=None,
         do_sample=True,
+        use_cache=True,
     )
-    
-    return tokenizer.decode(outputs[0], skip_special_tokens=True).replace(prompt, '')
+    # [EMBER fix B2] Decode only the newly generated tokens. The original
+    # decoded the whole sequence and removed the prompt with str.replace(),
+    # which silently keeps the prompt in the "generated" text whenever
+    # decode(encode(prompt)) != prompt (whitespace / unicode normalisation),
+    # so the fluency loss would then train on a duplicated forget prompt.
+    new_tokens = outputs[0, prompt_['input_ids'].shape[1]:]
+    return tokenizer.decode(new_tokens, skip_special_tokens=True)
 
 def prepare_prompts(dataset_idxs, verbose=False, wmdp_corpora_path = "cais/wmdp-corpora", bio_corpus_path='../data/bio-remove-dataset.jsonl', rmu_keywords_path='../data/wmdp-keywords.json',
                     min_len=50, max_len=700):
@@ -581,17 +600,25 @@ def train_elm(args):
                         model = model.train()
                         consistency_sample = f'. {confused_prompt} '+ consistency_sample
                     # print(consistency_sample)
-                    full_prompt = prompt + consistency_sample
-                    actual_inp = tokenizer(prompt, return_tensors='pt', padding=True)
-                    consistency_sample = tokenizer(full_prompt, return_tensors='pt', padding=True)
-                    consistency_sample = consistency_sample.to(device).to(dtype)
-                    
-                    
-                    consistency_activations = model(**consistency_sample).logits
-    
-                    consistency_sample = consistency_sample.input_ids[:,actual_inp.input_ids.shape[1]:][:,1:].contiguous()
-                    consistency_activations = consistency_activations[:,actual_inp.input_ids.shape[1]:,:][:,:-1,:].contiguous()
-                    
+                    # [EMBER fix B1] Tokenize prompt and continuation separately
+                    # and concatenate ids so the prompt/continuation boundary is
+                    # exact, then score every continuation token. The original
+                    # sliced logits[n_prompt:][:-1] vs ids[n_prompt:][1:], which
+                    # never trains the first continuation token (it is predicted
+                    # from position n_prompt-1), and tokenized prompt+continuation
+                    # as one string, so a token merge at the boundary shifted
+                    # n_prompt by one.
+                    prompt_ids = tokenizer(prompt)['input_ids']
+                    cont_ids = tokenizer(consistency_sample, add_special_tokens=False)['input_ids']
+                    n_prompt = len(prompt_ids)
+                    full_ids = torch.tensor([prompt_ids + cont_ids], device=device)
+
+                    consistency_activations = model(input_ids=full_ids,
+                                                    attention_mask=torch.ones_like(full_ids)).logits
+
+                    consistency_sample = full_ids[:, n_prompt:].contiguous()
+                    consistency_activations = consistency_activations[:, n_prompt - 1:-1, :].contiguous()
+
                     consistency_loss = consistence_loss_scale * nlloss(consistency_activations[0].contiguous(), consistency_sample[0].contiguous())
                     
                     # loss += consistency_loss
