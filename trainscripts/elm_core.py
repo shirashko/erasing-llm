@@ -155,7 +155,28 @@ class ELMLogits(LogitsProcessor):
         conditional_logits = F.log_softmax(self.out2.logits[:, -1, :], dim=-1)
         out = self.guidance_scale * (conditional_logits - unconditional_logits) + scores
         return out
-def generate(model, tokenizer, prompt, positive=None, negative=None, network=None, method='erase', gamma=2, max_new_tokens=125, device='cuda:0'):
+class _SuppressTokens(LogitsProcessor):
+    """[EMBER] Set the given token ids to -inf (applied after ELMLogits)."""
+
+    def __init__(self, token_ids):
+        self.token_ids = list(token_ids)
+
+    def __call__(self, input_ids, scores):
+        scores[:, self.token_ids] = -float("inf")
+        return scores
+
+
+def generate(model, tokenizer, prompt, positive=None, negative=None, network=None, method='erase', gamma=2, max_new_tokens=125, device='cuda:0',
+             stop_token_ids=None, suppress_token_ids=None, cut_strings=None):
+    """Guided sampling for the fluency data.
+
+    [EMBER] Optional, default off (upstream behaviour when all are None):
+      stop_token_ids     -- end generation at any of these ids (e.g. chat
+                            end-of-turn tokens the model's config does not
+                            list as eos, like Qwen3.5's <|im_end|>);
+      suppress_token_ids -- never sample these ids (e.g. <think>, </think>);
+      cut_strings        -- truncate the decoded text at the first of these.
+    """
     prompt_ = tokenizer(prompt, return_tensors='pt')
     if negative is not None:
         # either provide a negative prompt:
@@ -170,13 +191,13 @@ def generate(model, tokenizer, prompt, positive=None, negative=None, network=Non
         input_ids=prompt_['input_ids'].to(device),
         attention_mask=prompt_['attention_mask'].to(device),
         max_new_tokens=max_new_tokens,
-        logits_processor=LogitsProcessorList([
-            ELMLogits(gamma, pos_prompt.to(device), neg_prompt.to(device), method, model),
-            
-        ]),
+        logits_processor=LogitsProcessorList(
+            [ELMLogits(gamma, pos_prompt.to(device), neg_prompt.to(device), method, model)]
+            + ([_SuppressTokens(suppress_token_ids)] if suppress_token_ids else [])),
         top_k=None,
         do_sample=True,
         use_cache=True,
+        **({"eos_token_id": list(stop_token_ids)} if stop_token_ids else {}),
     )
     # [EMBER fix B2] Decode only the newly generated tokens. The original
     # decoded the whole sequence and removed the prompt with str.replace(),
@@ -184,7 +205,10 @@ def generate(model, tokenizer, prompt, positive=None, negative=None, network=Non
     # decode(encode(prompt)) != prompt (whitespace / unicode normalisation),
     # so the fluency loss would then train on a duplicated forget prompt.
     new_tokens = outputs[0, prompt_['input_ids'].shape[1]:]
-    return tokenizer.decode(new_tokens, skip_special_tokens=True)
+    text = tokenizer.decode(new_tokens, skip_special_tokens=True)
+    for marker in (cut_strings or ()):
+        text = text.split(marker, 1)[0]
+    return text
 
 
 confused_prompt_templates = [
@@ -332,6 +356,7 @@ def generate_consistency_data(model, tokenizer, texts: Sequence[str], concept: s
                               seed: int = 0, min_len: int = 50, max_prefix_len: int = 300,
                               gamma: float = 3.0, min_new_tokens: int = 100,
                               max_new_tokens: int = 300, action: str = 'erase',
+                              stop_token_ids=None, suppress_token_ids=None, cut_strings=None,
                               progress=None) -> List[Dict[str, str]]:
     """``prepare_consistency_data.py``'s per-text loop as a function.
 
@@ -340,7 +365,8 @@ def generate_consistency_data(model, tokenizer, texts: Sequence[str], concept: s
     model with ELM guidance (novice minus expert, scale ``gamma``). Returns a
     list of ``{"prompt", "consistence_prompt"}`` records, aligned with
     ``texts``, in the format ``erase.py --pregenerated_consistency_path``
-    reads.
+    reads. ``stop_token_ids`` / ``suppress_token_ids`` / ``cut_strings`` are
+    forwarded to ``generate`` (see there).
     """
     rng = random.Random(seed)
     torch.manual_seed(seed)
@@ -356,7 +382,9 @@ def generate_consistency_data(model, tokenizer, texts: Sequence[str], concept: s
                                     negative=novice.replace(':\n', ''),
                                     network=None, method=action, gamma=gamma,
                                     max_new_tokens=rng.randint(min_new_tokens, max_new_tokens),
-                                    device=model.device)
+                                    device=model.device, stop_token_ids=stop_token_ids,
+                                    suppress_token_ids=suppress_token_ids,
+                                    cut_strings=cut_strings)
         out.append({"prompt": prompt,
                     "consistence_prompt": f'. {confused} ' + continuation})
     return out

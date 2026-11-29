@@ -64,3 +64,34 @@ config options with the released code's values as defaults.
       numerically identical because frozen parameters never get gradients.
 * `erase.py`'s CLI still works as before from `trainscripts/`. The edit
   vector is now computed in fp32 instead of fp64.
+
+## Third commit: stop and suppress controls for fluency sampling
+
+`elm_core.generate` and `generate_consistency_data` take three optional
+arguments. They default to `None`, which gives the upstream behaviour.
+
+* `stop_token_ids`: end generation at any of these ids.
+* `suppress_token_ids`: never sample these ids.
+* `cut_strings`: truncate the decoded text at the first of these strings.
+
+Why: Qwen3.5 ships no `generation_config.json`, and its config eos is only
+`<|endoftext|>`. Sampling on raw text therefore ran past `<|im_end|>` into a
+new chat turn, often opening a reasoning block:
+
+```
+<think>
+Here's a thinking process …
+```
+
+Both chat markers are dropped by `skip_special_tokens`, so this text landed
+in the fluency target with no visible boundary. On 24 forget sentences with
+γ = 3:
+
+* 25% of samples contained `<think>`;
+* about 19% of all fluency tokens came after it;
+* without guidance, the figures were 12% of samples and 5% of tokens.
+
+EMBER passes `<|im_end|>` and the other end-of-turn ids as stop ids, and
+`<think>` / `</think>` as suppressed ids. Gemma-2 and Llama-3.1 already stop
+at their end-of-turn token and have no think tokens, so their output does
+not change.
