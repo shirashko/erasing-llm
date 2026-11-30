@@ -419,7 +419,7 @@ class ELMTrainConfig:
 def train_elm_lora(model, tokenizer, forget: Sequence[str], retain: Sequence[str],
                    concept: str, cfg: ELMTrainConfig,
                    consistency_data: Optional[Sequence[Dict[str, str]]] = None,
-                   progress=None) -> Dict[str, float]:
+                   progress=None, on_epoch_end=None) -> Dict[str, float]:
     """``erase.train_elm``'s optimisation loop over in-memory text lists.
 
     ``model`` must already carry the LoRA adapters (``get_peft_model``).
@@ -428,6 +428,9 @@ def train_elm_lora(model, tokenizer, forget: Sequence[str], retain: Sequence[str
     pre-generated continuation for that text; gradients accumulate over
     ``grad_accumulation_steps`` texts. Unlike upstream, a final partial
     accumulation window is also applied. Returns mean losses.
+
+    ``on_epoch_end(epoch, mean_losses)``, if given, is called after each pass
+    over ``forget`` (epoch counts from 1) with that epoch's mean loss terms.
     """
     if cfg.eta_schedule not in ("linear", "constant"):
         raise ValueError(f"eta_schedule must be 'linear' or 'constant', got {cfg.eta_schedule!r}")
@@ -442,6 +445,7 @@ def train_elm_lora(model, tokenizer, forget: Sequence[str], retain: Sequence[str
     model.train()
 
     sums = {"erase": 0.0, "retain": 0.0, "consistence": 0.0}
+    epoch_sums = dict(sums)
     n = 0
     total = cfg.num_epochs * len(forget)
     steps = range(total)
@@ -459,6 +463,7 @@ def train_elm_lora(model, tokenizer, forget: Sequence[str], retain: Sequence[str
                 temperature=cfg.temperature, soft=cfg.use_erase_soft_loss, loss=cfg.loss)
             l.backward()
             sums["erase"] += l.item()
+            epoch_sums["erase"] += l.item()
 
         if cfg.retain_loss_scale != 0 and retain:
             l = cfg.retain_loss_scale * retain_loss(
@@ -466,6 +471,7 @@ def train_elm_lora(model, tokenizer, forget: Sequence[str], retain: Sequence[str
                 soft=cfg.use_retain_soft_loss, loss=cfg.loss)
             l.backward()
             sums["retain"] += l.item()
+            epoch_sums["retain"] += l.item()
 
         if cfg.consistence_loss_scale != 0:
             rec = consistency_data[idx % len(consistency_data)]
@@ -474,11 +480,16 @@ def train_elm_lora(model, tokenizer, forget: Sequence[str], retain: Sequence[str
                 l = cfg.consistence_loss_scale * l
                 l.backward()
                 sums["consistence"] += l.item()
+                epoch_sums["consistence"] += l.item()
 
         n += 1
         if n % cfg.grad_accumulation_steps == 0:
             optimizer.step()
             optimizer.zero_grad()
+        if on_epoch_end is not None and (it + 1) % len(forget) == 0:
+            on_epoch_end((it + 1) // len(forget),
+                         {k: v / len(forget) for k, v in epoch_sums.items()})
+            epoch_sums = dict.fromkeys(epoch_sums, 0.0)
     if n % cfg.grad_accumulation_steps != 0:
         optimizer.step()
         optimizer.zero_grad()

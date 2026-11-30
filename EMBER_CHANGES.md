@@ -95,3 +95,11 @@ EMBER passes `<|im_end|>` and the other end-of-turn ids as stop ids, and
 `<think>` / `</think>` as suppressed ids. Gemma-2 and Llama-3.1 already stop
 at their end-of-turn token and have no think tokens, so their output does
 not change.
+
+## Fourth commit: per-epoch callback in train_elm_lora
+
+`train_elm_lora` takes an optional `on_epoch_end(epoch, mean_losses)`. It is
+called after each pass over the forget texts (epoch counts from 1) with that
+epoch's mean erase, retain and fluency terms. It defaults to `None`, so the
+training itself is unchanged; EMBER uses it to log progress during long
+cells.
